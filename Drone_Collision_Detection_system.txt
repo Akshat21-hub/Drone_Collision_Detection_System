@@ -1,0 +1,930 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Play, Pause, RotateCcw, Settings, Download, Zap, Activity, AlertTriangle, CheckCircle } from 'lucide-react';
+
+const DroneCollisionSystem = () => {
+  const canvasRef = useRef(null);
+  const animationRef = useRef(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [frame, setFrame] = useState(0);
+  const [config, setConfig] = useState({
+    numDrones: 6,
+    animFrames: 75,
+    intersectDisplayFrames: 60,
+    seed: null,
+    speed: 40,
+    showTrails: true,
+    showGrid: true,
+    colorScheme: 'neon'
+  });
+  const [showConfig, setShowConfig] = useState(false);
+  const [simulationData, setSimulationData] = useState(null);
+  const [activeCollisions, setActiveCollisions] = useState([]);
+  const [stats, setStats] = useState({ totalCollisions: 0, criticalPaths: [], avgSpeed: 0 });
+  const [droneTrails, setDroneTrails] = useState({});
+  const [showStats, setShowStats] = useState(true);
+
+  // Color schemes
+  const colorSchemes = {
+    neon: ['#5EE7FF', '#FF7AC2', '#7EFF6E', '#FFD76E', '#FF8A50', '#B38CFF'],
+    sunset: ['#FF6B9D', '#FFA500', '#FFD700', '#FF1493', '#FF4500', '#FF69B4'],
+    ocean: ['#00CED1', '#4682B4', '#1E90FF', '#00BFFF', '#87CEEB', '#5F9EA0'],
+    matrix: ['#00FF00', '#39FF14', '#00FF7F', '#7FFF00', '#ADFF2F', '#32CD32']
+  };
+
+  const COLORS = colorSchemes[config.colorScheme];
+  const POINT_MARGIN = 1;
+  const X_RANGE = [0, 10];
+  const Y_RANGE = [0, 10];
+  const DRONE_MARKER_SIZE = 14;
+
+  // Particle system for collision effects
+  const [particles, setParticles] = useState([]);
+
+  const createCollisionParticles = (x, y) => {
+    const newParticles = [];
+    for (let i = 0; i < 20; i++) {
+      const angle = (Math.PI * 2 * i) / 20;
+      newParticles.push({
+        x, y,
+        vx: Math.cos(angle) * 2,
+        vy: Math.sin(angle) * 2,
+        life: 30,
+        color: `hsl(${Math.random() * 60}, 100%, 50%)`
+      });
+    }
+    return newParticles;
+  };
+
+  // Geometry helpers
+  const ccw = (A, B, C) => {
+    return (C[1] - A[1]) * (B[0] - A[0]) > (B[1] - A[1]) * (C[0] - A[0]);
+  };
+
+  const segmentsIntersect = (A, B, C, D) => {
+    if (Math.max(A[0], B[0]) < Math.min(C[0], D[0]) ||
+        Math.max(C[0], D[0]) < Math.min(A[0], B[0]) ||
+        Math.max(A[1], B[1]) < Math.min(C[1], D[1]) ||
+        Math.max(C[1], D[1]) < Math.min(A[1], B[1])) {
+      return false;
+    }
+    return (ccw(A, C, D) !== ccw(B, C, D)) && (ccw(A, B, C) !== ccw(A, B, D));
+  };
+
+  const lineIntersection = (A, B, C, D) => {
+    const [x1, y1] = A;
+    const [x2, y2] = B;
+    const [x3, y3] = C;
+    const [x4, y4] = D;
+    const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+    
+    if (Math.abs(denom) < 1e-9) return null;
+    
+    const px = ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denom;
+    const py = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denom;
+    const eps = 1e-8;
+    
+    if (Math.min(x1, x2) - eps <= px && px <= Math.max(x1, x2) + eps &&
+        Math.min(y1, y2) - eps <= py && py <= Math.max(y1, y2) + eps &&
+        Math.min(x3, x4) - eps <= px && px <= Math.max(x3, x4) + eps &&
+        Math.min(y3, y4) - eps <= py && py <= Math.max(y3, y4) + eps) {
+      return [px, py];
+    }
+    return null;
+  };
+
+  const seededRandom = (seed) => {
+    let state = seed || Math.random() * 1000000;
+    return () => {
+      state = (state * 9301 + 49297) % 233280;
+      return state / 233280;
+    };
+  };
+
+  const randomPoint = (rng, xrng, yrng) => {
+    return [
+      rng() * (xrng[1] - xrng[0] - 2 * POINT_MARGIN) + xrng[0] + POINT_MARGIN,
+      rng() * (yrng[1] - yrng[0] - 2 * POINT_MARGIN) + yrng[0] + POINT_MARGIN
+    ];
+  };
+
+  const generateRandomPaths = (n, seed) => {
+    const rng = seededRandom(seed);
+    const paths = {};
+    
+    for (let i = 1; i <= n; i++) {
+      const numPoints = rng() < 0.66 ? 2 : 3;
+      let pts = [];
+      for (let j = 0; j < numPoints; j++) {
+        pts.push(randomPoint(rng, X_RANGE, Y_RANGE));
+      }
+      pts = pts.map(([x, y]) => [
+        x + (rng() - 0.5) * 0.1,
+        y + (rng() - 0.5) * 0.1
+      ]);
+      paths[`Drone ${i}`] = pts;
+    }
+    return paths;
+  };
+
+  const computeIntersections = (dronePaths) => {
+    const intersections = [];
+    const drones = Object.keys(dronePaths);
+    const pathCollisions = {};
+    
+    for (let i = 0; i < drones.length; i++) {
+      for (let j = i + 1; j < drones.length; j++) {
+        const p1 = dronePaths[drones[i]];
+        const p2 = dronePaths[drones[j]];
+        
+        for (let a = 0; a < p1.length - 1; a++) {
+          for (let b = 0; b < p2.length - 1; b++) {
+            const A = p1[a], B = p1[a + 1];
+            const C = p2[b], D = p2[b + 1];
+            
+            if (segmentsIntersect(A, B, C, D)) {
+              const pt = lineIntersection(A, B, C, D);
+              if (pt) {
+                intersections.push({
+                  point: pt,
+                  drones: [drones[i], drones[j]],
+                  shown: false,
+                  framesLeft: 0
+                });
+                pathCollisions[drones[i]] = (pathCollisions[drones[i]] || 0) + 1;
+                pathCollisions[drones[j]] = (pathCollisions[drones[j]] || 0) + 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    
+    intersections.sort((a, b) => a.point[0] - b.point[0]);
+    
+    const criticalPaths = Object.entries(pathCollisions)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([drone, count]) => ({ drone, count }));
+    
+    return { intersections, criticalPaths };
+  };
+
+  const computeHeading = (pFrom, pTo) => {
+    const dx = pTo[0] - pFrom[0];
+    const dy = pTo[1] - pFrom[1];
+    return Math.atan2(dy, dx);
+  };
+
+  // Initialize simulation
+  useEffect(() => {
+    const dronePaths = generateRandomPaths(config.numDrones, config.seed);
+    const { intersections, criticalPaths } = computeIntersections(dronePaths);
+    setSimulationData({ dronePaths, intersections });
+    setStats({ totalCollisions: intersections.length, criticalPaths, avgSpeed: 45 });
+    setFrame(0);
+    setIsPlaying(false);
+    setDroneTrails({});
+  }, [config.numDrones, config.seed, config.colorScheme]);
+
+  // Draw function with enhanced effects
+  const draw = (ctx, currentFrame) => {
+    if (!simulationData) return;
+    
+    const { dronePaths, intersections } = simulationData;
+    const canvas = ctx.canvas;
+    const width = canvas.width;
+    const height = canvas.height;
+    
+    // Clear canvas
+    ctx.clearRect(0, 0, width, height);
+    
+    // Draw enhanced radar background with animated pulse
+    const cx = width / 2;
+    const cy = height / 2;
+    const pulse = Math.sin(currentFrame * 0.1) * 0.1 + 1;
+    const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) / 2 * pulse);
+    gradient.addColorStop(0, 'rgba(15, 50, 70, 1)');
+    gradient.addColorStop(0.5, 'rgba(10, 30, 50, 1)');
+    gradient.addColorStop(1, 'rgba(5, 15, 25, 1)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, width, height);
+    
+    // Grid overlay
+    if (config.showGrid) {
+      ctx.strokeStyle = 'rgba(100, 180, 180, 0.15)';
+      ctx.lineWidth = 0.5;
+      const gridSize = width / 10;
+      for (let i = 0; i <= 10; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * gridSize, 0);
+        ctx.lineTo(i * gridSize, height);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, i * gridSize);
+        ctx.lineTo(width, i * gridSize);
+        ctx.stroke();
+      }
+    }
+    
+    // Animated concentric rings
+    ctx.strokeStyle = 'rgba(100, 200, 200, 0.2)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([8, 8]);
+    for (let k = 1; k <= 4; k++) {
+      const r = (k / 5) * Math.min(width, height) * 0.4;
+      const offset = (currentFrame * 2) % 16;
+      ctx.setLineDash([8, 8]);
+      ctx.lineDashOffset = -offset;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, 2 * Math.PI);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    
+    const toScreenX = (x) => ((x - X_RANGE[0]) / (X_RANGE[1] - X_RANGE[0])) * width;
+    const toScreenY = (y) => height - ((y - Y_RANGE[0]) / (Y_RANGE[1] - Y_RANGE[0])) * height;
+    
+    // Draw drone trails with fade effect
+    if (config.showTrails) {
+      Object.entries(droneTrails).forEach(([droneId, trail]) => {
+        const idx = parseInt(droneId.split(' ')[1]) - 1;
+        ctx.strokeStyle = COLORS[idx % COLORS.length];
+        for (let i = 1; i < trail.length; i++) {
+          ctx.globalAlpha = (i / trail.length) * 0.5;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(toScreenX(trail[i-1][0]), toScreenY(trail[i-1][1]));
+          ctx.lineTo(toScreenX(trail[i][0]), toScreenY(trail[i][1]));
+          ctx.stroke();
+        }
+      });
+      ctx.globalAlpha = 1;
+    }
+    
+    // Draw drone paths with glow
+    Object.entries(dronePaths).forEach(([drone, pts], idx) => {
+      // Glow effect
+      ctx.shadowBlur = 15;
+      ctx.shadowColor = COLORS[idx % COLORS.length];
+      ctx.strokeStyle = COLORS[idx % COLORS.length];
+      ctx.lineWidth = 3;
+      ctx.globalAlpha = 0.8;
+      ctx.beginPath();
+      pts.forEach((pt, i) => {
+        const sx = toScreenX(pt[0]);
+        const sy = toScreenY(pt[1]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      
+      // Waypoints with pulse
+      const pulseSize = 4 + Math.sin(currentFrame * 0.15) * 2;
+      ctx.fillStyle = COLORS[idx % COLORS.length];
+      ctx.globalAlpha = 1;
+      pts.forEach(pt => {
+        ctx.beginPath();
+        ctx.arc(toScreenX(pt[0]), toScreenY(pt[1]), pulseSize, 0, 2 * Math.PI);
+        ctx.fill();
+        // Outer ring
+        ctx.strokeStyle = COLORS[idx % COLORS.length];
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(toScreenX(pt[0]), toScreenY(pt[1]), pulseSize + 2, 0, 2 * Math.PI);
+        ctx.stroke();
+      });
+    });
+    
+    ctx.globalAlpha = 1;
+    
+    // Draw all intersection points with animated rings
+    ctx.lineWidth = 2;
+    intersections.forEach(int => {
+      const ringSize = 6 + Math.sin(currentFrame * 0.2) * 2;
+      ctx.strokeStyle = 'rgba(255, 100, 100, 0.6)';
+      ctx.beginPath();
+      ctx.arc(toScreenX(int.point[0]), toScreenY(int.point[1]), ringSize, 0, 2 * Math.PI);
+      ctx.stroke();
+    });
+    
+    // Enhanced sweep line with glow
+    const sweepX = X_RANGE[0] + (X_RANGE[1] - X_RANGE[0]) * (currentFrame / Math.max(1, config.animFrames - 1));
+    ctx.shadowBlur = 20;
+    ctx.shadowColor = '#FF6B6B';
+    ctx.strokeStyle = '#FF6B6B';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 10]);
+    ctx.lineDashOffset = -(currentFrame * 2) % 20;
+    ctx.beginPath();
+    ctx.moveTo(toScreenX(sweepX), 0);
+    ctx.lineTo(toScreenX(sweepX), height);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+    
+    // Update particles
+    const updatedParticles = particles.map(p => ({
+      ...p,
+      x: p.x + p.vx,
+      y: p.y + p.vy,
+      life: p.life - 1
+    })).filter(p => p.life > 0);
+    setParticles(updatedParticles);
+    
+    // Draw particles
+    updatedParticles.forEach(p => {
+      ctx.globalAlpha = p.life / 30;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+    
+    // Update and draw active intersections with enhanced effects
+    const newActive = [];
+    intersections.forEach(int => {
+      if (!int.shown && int.point[0] <= sweepX) {
+        int.shown = true;
+        int.framesLeft = config.intersectDisplayFrames;
+        // Create particle explosion
+        const sx = toScreenX(int.point[0]);
+        const sy = toScreenY(int.point[1]);
+        setParticles(prev => [...prev, ...createCollisionParticles(sx, sy)]);
+      }
+      if (int.shown && int.framesLeft > 0) {
+        int.framesLeft--;
+        newActive.push(int);
+        
+        const sx = toScreenX(int.point[0]);
+        const sy = toScreenY(int.point[1]);
+        
+        // Animated glow rings
+        for (let i = 0; i < 3; i++) {
+          const ringPhase = (currentFrame * 3 + i * 10) % 40;
+          const ringRadius = 15 + ringPhase;
+          const ringAlpha = 1 - (ringPhase / 40);
+          ctx.strokeStyle = `rgba(255, 49, 49, ${ringAlpha * 0.5})`;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, ringRadius, 0, 2 * Math.PI);
+          ctx.stroke();
+        }
+        
+        // Core with pulse
+        const coreSize = 8 + Math.sin(currentFrame * 0.3) * 2;
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = '#FF0000';
+        ctx.fillStyle = '#FF0000';
+        ctx.beginPath();
+        ctx.arc(sx, sy, coreSize, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        
+        // Enhanced annotation
+        ctx.save();
+        const text = `${int.drones[0]} ⚠ ${int.drones[1]}`;
+        ctx.font = 'bold 12px sans-serif';
+        const textWidth = ctx.measureText(text).width;
+        const boxX = sx + 20;
+        const boxY = sy - 25;
+        
+        // Shadow for depth
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+        ctx.fillStyle = 'rgba(255, 50, 50, 0.95)';
+        ctx.strokeStyle = 'rgba(255, 200, 0, 0.8)';
+        ctx.lineWidth = 2;
+        
+        // Rounded rectangle
+        const radius = 8;
+        ctx.beginPath();
+        ctx.moveTo(boxX - 5 + radius, boxY - 18);
+        ctx.arcTo(boxX + textWidth + 5, boxY - 18, boxX + textWidth + 5, boxY + 7, radius);
+        ctx.arcTo(boxX + textWidth + 5, boxY + 7, boxX - 5, boxY + 7, radius);
+        ctx.arcTo(boxX - 5, boxY + 7, boxX - 5, boxY - 18, radius);
+        ctx.arcTo(boxX - 5, boxY - 18, boxX + textWidth + 5, boxY - 18, radius);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = '#FFF';
+        ctx.fillText(text, boxX, boxY);
+        ctx.restore();
+      }
+    });
+    setActiveCollisions(newActive);
+    
+    // Draw drone markers with enhanced visuals
+    Object.entries(dronePaths).forEach(([drone, pts], idx) => {
+      const totalPoints = pts.length;
+      const t = (currentFrame / Math.max(1, config.animFrames - 1)) * (totalPoints - 1);
+      const segIdx = Math.floor(t);
+      
+      let newx, newy, heading;
+      if (segIdx >= totalPoints - 1) {
+        [newx, newy] = pts[totalPoints - 1];
+        heading = totalPoints >= 2 ? computeHeading(pts[totalPoints - 2], pts[totalPoints - 1]) : 0;
+      } else {
+        const [x1, y1] = pts[segIdx];
+        const [x2, y2] = pts[segIdx + 1];
+        const localT = t - segIdx;
+        newx = x1 + (x2 - x1) * localT;
+        newy = y1 + (y2 - y1) * localT;
+        heading = computeHeading([x1, y1], [x2, y2]);
+      }
+      
+      // Update trail
+      if (config.showTrails) {
+        setDroneTrails(prev => {
+          const trail = prev[drone] || [];
+          const newTrail = [...trail, [newx, newy]];
+          return { ...prev, [drone]: newTrail.slice(-20) }; // Keep last 20 positions
+        });
+      }
+      
+      const sx = toScreenX(newx);
+      const sy = toScreenY(newy);
+      
+      // Draw drone shadow
+      ctx.save();
+      ctx.translate(sx + 3, sy + 3);
+      ctx.rotate(heading);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+      ctx.beginPath();
+      ctx.moveTo(DRONE_MARKER_SIZE, 0);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 2, DRONE_MARKER_SIZE / 2);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 2, -DRONE_MARKER_SIZE / 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      
+      // Draw triangle marker with glow
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(heading);
+      
+      // Outer glow
+      ctx.shadowBlur = 15;
+      ctx.shadowColor = COLORS[idx % COLORS.length];
+      ctx.fillStyle = COLORS[idx % COLORS.length];
+      ctx.strokeStyle = '#FFF';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(DRONE_MARKER_SIZE, 0);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 2, DRONE_MARKER_SIZE / 2);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 2, -DRONE_MARKER_SIZE / 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      
+      // Inner highlight
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
+      ctx.beginPath();
+      ctx.moveTo(DRONE_MARKER_SIZE * 0.6, 0);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 4, DRONE_MARKER_SIZE / 4);
+      ctx.lineTo(-DRONE_MARKER_SIZE / 4, -DRONE_MARKER_SIZE / 4);
+      ctx.closePath();
+      ctx.fill();
+      
+      ctx.restore();
+    });
+    
+    // Enhanced status overlay
+    const gradient2 = ctx.createLinearGradient(0, 0, 350, 0);
+    gradient2.addColorStop(0, 'rgba(0, 0, 0, 0.85)');
+    gradient2.addColorStop(1, 'rgba(20, 40, 60, 0.85)');
+    ctx.fillStyle = gradient2;
+    ctx.strokeStyle = 'rgba(100, 200, 255, 0.5)';
+    ctx.lineWidth = 2;
+    
+    // Rounded rectangle for status
+    ctx.beginPath();
+    ctx.roundRect(10, 10, 350, 70, 10);
+    ctx.fill();
+    ctx.stroke();
+    
+    ctx.fillStyle = '#00FF88';
+    ctx.font = 'bold 16px monospace';
+    ctx.fillText(`⚡ Sweep X: ${sweepX.toFixed(2)} km`, 25, 35);
+    
+    ctx.fillStyle = newActive.length > 0 ? '#FF4444' : '#44FF44';
+    ctx.font = 'bold 16px monospace';
+    ctx.fillText(`⚠ Active Collisions: ${newActive.length}`, 25, 60);
+    
+    // Progress bar
+    const progress = currentFrame / (config.animFrames - 1);
+    ctx.fillStyle = 'rgba(50, 50, 50, 0.8)';
+    ctx.fillRect(10, height - 30, width - 20, 20);
+    
+    const progressGradient = ctx.createLinearGradient(10, 0, 10 + (width - 20) * progress, 0);
+    progressGradient.addColorStop(0, '#00FF88');
+    progressGradient.addColorStop(1, '#00AAFF');
+    ctx.fillStyle = progressGradient;
+    ctx.fillRect(10, height - 30, (width - 20) * progress, 20);
+    
+    ctx.strokeStyle = 'rgba(100, 200, 255, 0.8)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(10, height - 30, width - 20, 20);
+    
+    // Final summary with animation
+    if (currentFrame === config.animFrames - 1) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(width / 2 - 250, height / 2 - 80, 500, 160, 15);
+      ctx.fill();
+      ctx.strokeStyle = '#00FF88';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      
+      ctx.fillStyle = '#00FF88';
+      ctx.font = 'bold 28px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('✓ SIMULATION COMPLETE', width / 2, height / 2 - 30);
+      
+      ctx.fillStyle = '#FFD700';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText(`${intersections.length} COLLISIONS DETECTED`, width / 2, height / 2 + 10);
+      
+      ctx.fillStyle = '#AAA';
+      ctx.font = '16px sans-serif';
+      ctx.fillText(`Analyzed ${config.numDrones} drone paths`, width / 2, height / 2 + 45);
+      ctx.textAlign = 'left';
+    }
+  };
+
+  // Animation loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d');
+    draw(ctx, frame);
+    
+    if (isPlaying && frame < config.animFrames - 1) {
+      animationRef.current = setTimeout(() => {
+        setFrame(f => f + 1);
+      }, config.speed);
+    } else if (frame >= config.animFrames - 1) {
+      setIsPlaying(false);
+    }
+    
+    return () => {
+      if (animationRef.current) clearTimeout(animationRef.current);
+    };
+  }, [frame, isPlaying, simulationData, config.speed]);
+
+  const handlePlayPause = () => {
+    if (frame >= config.animFrames - 1) {
+      setFrame(0);
+      setDroneTrails({});
+      setIsPlaying(true);
+    } else {
+      setIsPlaying(!isPlaying);
+    }
+  };
+
+  const handleReset = () => {
+    setFrame(0);
+    setIsPlaying(false);
+    setDroneTrails({});
+    setParticles([]);
+    if (simulationData) {
+      simulationData.intersections.forEach(int => {
+        int.shown = false;
+        int.framesLeft = 0;
+      });
+    }
+  };
+
+  const handleDownload = () => {
+    const canvas = canvasRef.current;
+    const link = document.createElement('a');
+    link.download = 'drone-collision-analysis.png';
+    link.href = canvas.toDataURL();
+    link.click();
+  };
+
+  const handleConfigChange = (key, value) => {
+    setConfig(prev => ({ ...prev, [key]: value }));
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-gray-900 via-blue-900 to-gray-900 p-4">
+      <div className="max-w-7xl mx-auto">
+        <div className="bg-gray-800 rounded-2xl shadow-2xl p-8 border border-cyan-500/30">
+          {/* Header */}
+          <div className="text-center mb-8">
+            <div className="flex items-center justify-center gap-3 mb-3">
+              <Activity className="text-cyan-400" size={36} />
+              <h1 className="text-4xl font-bold bg-gradient-to-r from-cyan-400 to-blue-400 bg-clip-text text-transparent">
+                Drone Airspace Collision Detection System
+              </h1>
+            </div>
+            <p className="text-gray-300 text-lg">Bentley-Ottmann Algorithm • Real-time Visualization</p>
+          </div>
+          
+          {/* Main Grid Layout */}
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+            {/* Canvas - Takes 3 columns */}
+            <div className="lg:col-span-3">
+              <div className="bg-black rounded-xl p-2 border-2 border-cyan-500/50 shadow-xl shadow-cyan-500/20">
+                <canvas
+                  ref={canvasRef}
+                  width={900}
+                  height={900}
+                  className="w-full rounded-lg"
+                />
+              </div>
+            </div>
+            
+            {/* Stats Panel - 1 column */}
+            {showStats && (
+              <div className="space-y-4">
+                {/* Live Stats Card */}
+                <div className="bg-gradient-to-br from-gray-700 to-gray-800 rounded-xl p-4 border border-cyan-500/30">
+                  <div className="flex items-center gap-2 mb-3">
+                    <Zap className="text-yellow-400" size={20} />
+                    <h3 className="text-white font-bold">Live Statistics</h3>
+                  </div>
+                  <div className="space-y-3">
+                    <div className="bg-gray-900/50 rounded-lg p-3">
+                      <div className="text-gray-400 text-xs mb-1">Total Collisions</div>
+                      <div className="text-2xl font-bold text-red-400">{stats.totalCollisions}</div>
+                    </div>
+                    <div className="bg-gray-900/50 rounded-lg p-3">
+                      <div className="text-gray-400 text-xs mb-1">Active Warnings</div>
+                      <div className="text-2xl font-bold text-orange-400">{activeCollisions.length}</div>
+                    </div>
+                    <div className="bg-gray-900/50 rounded-lg p-3">
+                      <div className="text-gray-400 text-xs mb-1">Drones Tracked</div>
+                      <div className="text-2xl font-bold text-cyan-400">{config.numDrones}</div>
+                    </div>
+                    <div className="bg-gray-900/50 rounded-lg p-3">
+                      <div className="text-gray-400 text-xs mb-1">Progress</div>
+                      <div className="text-2xl font-bold text-green-400">
+                        {((frame / (config.animFrames - 1)) * 100).toFixed(0)}%
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                
+                {/* Critical Paths Card */}
+                <div className="bg-gradient-to-br from-red-900/30 to-gray-800 rounded-xl p-4 border border-red-500/30">
+                  <div className="flex items-center gap-2 mb-3">
+                    <AlertTriangle className="text-red-400" size={20} />
+                    <h3 className="text-white font-bold">Critical Paths</h3>
+                  </div>
+                  <div className="space-y-2">
+                    {stats.criticalPaths.length > 0 ? (
+                      stats.criticalPaths.map((path, idx) => (
+                        <div key={idx} className="bg-gray-900/50 rounded-lg p-2 flex justify-between items-center">
+                          <span className="text-gray-300 text-sm">{path.drone}</span>
+                          <span className="bg-red-500 text-white text-xs px-2 py-1 rounded-full font-bold">
+                            {path.count} ⚠
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="text-gray-400 text-sm text-center py-2">No collisions yet</div>
+                    )}
+                  </div>
+                </div>
+                
+                {/* Status Indicator */}
+                <div className="bg-gradient-to-br from-gray-700 to-gray-800 rounded-xl p-4 border border-cyan-500/30">
+                  <div className="flex items-center gap-2 mb-2">
+                    {isPlaying ? (
+                      <>
+                        <Activity className="text-green-400 animate-pulse" size={20} />
+                        <span className="text-green-400 font-bold">SCANNING</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle className="text-gray-400" size={20} />
+                        <span className="text-gray-400 font-bold">PAUSED</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="text-gray-300 text-xs">
+                    Frame: {frame + 1} / {config.animFrames}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+          
+          {/* Controls */}
+          <div className="mt-6 flex flex-wrap gap-3 justify-center items-center">
+            <button
+              onClick={handlePlayPause}
+              className="flex items-center gap-2 px-8 py-4 bg-gradient-to-r from-green-600 to-green-500 hover:from-green-500 hover:to-green-400 text-white rounded-xl font-bold transition transform hover:scale-105 shadow-lg"
+            >
+              {isPlaying ? <Pause size={24} /> : <Play size={24} />}
+              {isPlaying ? 'PAUSE' : frame >= config.animFrames - 1 ? 'RESTART' : 'PLAY'}
+            </button>
+            
+            <button
+              onClick={handleReset}
+              className="flex items-center gap-2 px-8 py-4 bg-gradient-to-r from-red-600 to-red-500 hover:from-red-500 hover:to-red-400 text-white rounded-xl font-bold transition transform hover:scale-105 shadow-lg"
+            >
+              <RotateCcw size={24} />
+              RESET
+            </button>
+            
+            <button
+              onClick={() => setShowConfig(!showConfig)}
+              className="flex items-center gap-2 px-8 py-4 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white rounded-xl font-bold transition transform hover:scale-105 shadow-lg"
+            >
+              <Settings size={24} />
+              SETTINGS
+            </button>
+            
+            <button
+              onClick={handleDownload}
+              className="flex items-center gap-2 px-8 py-4 bg-gradient-to-r from-purple-600 to-purple-500 hover:from-purple-500 hover:to-purple-400 text-white rounded-xl font-bold transition transform hover:scale-105 shadow-lg"
+            >
+              <Download size={24} />
+              EXPORT
+            </button>
+            
+            <button
+              onClick={() => setShowStats(!showStats)}
+              className="flex items-center gap-2 px-8 py-4 bg-gradient-to-r from-yellow-600 to-yellow-500 hover:from-yellow-500 hover:to-yellow-400 text-white rounded-xl font-bold transition transform hover:scale-105 shadow-lg"
+            >
+              <Activity size={24} />
+              {showStats ? 'HIDE STATS' : 'SHOW STATS'}
+            </button>
+          </div>
+          
+          {/* Configuration Panel */}
+          {showConfig && (
+            <div className="mt-6 bg-gradient-to-br from-gray-700 to-gray-800 rounded-xl p-6 border border-cyan-500/30">
+              <h3 className="text-white font-bold text-xl mb-4 flex items-center gap-2">
+                <Settings size={24} className="text-cyan-400" />
+                Configuration Panel
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Number of Drones</label>
+                  <input
+                    type="number"
+                    min="2"
+                    max="12"
+                    value={config.numDrones}
+                    onChange={(e) => handleConfigChange('numDrones', parseInt(e.target.value))}
+                    className="w-full px-4 py-3 bg-gray-600 text-white rounded-lg border border-cyan-500/30 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Animation Frames</label>
+                  <input
+                    type="number"
+                    min="30"
+                    max="200"
+                    value={config.animFrames}
+                    onChange={(e) => handleConfigChange('animFrames', parseInt(e.target.value))}
+                    className="w-full px-4 py-3 bg-gray-600 text-white rounded-lg border border-cyan-500/30 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Collision Display (frames)</label>
+                  <input
+                    type="number"
+                    min="10"
+                    max="120"
+                    value={config.intersectDisplayFrames}
+                    onChange={(e) => handleConfigChange('intersectDisplayFrames', parseInt(e.target.value))}
+                    className="w-full px-4 py-3 bg-gray-600 text-white rounded-lg border border-cyan-500/30 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Animation Speed</label>
+                  <input
+                    type="range"
+                    min="10"
+                    max="100"
+                    step="5"
+                    value={config.speed}
+                    onChange={(e) => handleConfigChange('speed', parseInt(e.target.value))}
+                    className="w-full h-2 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-cyan-500"
+                  />
+                  <div className="flex justify-between text-xs mt-1">
+                    <span className="text-gray-400">Fast</span>
+                    <span className="text-cyan-400 font-bold">{config.speed}ms/frame</span>
+                    <span className="text-gray-400">Slow</span>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Random Seed</label>
+                  <input
+                    type="number"
+                    value={config.seed || ''}
+                    onChange={(e) => handleConfigChange('seed', e.target.value ? parseInt(e.target.value) : null)}
+                    placeholder="Random (leave empty)"
+                    className="w-full px-4 py-3 bg-gray-600 text-white rounded-lg border border-cyan-500/30 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-300 mb-2 font-semibold">Color Scheme</label>
+                  <select
+                    value={config.colorScheme}
+                    onChange={(e) => handleConfigChange('colorScheme', e.target.value)}
+                    className="w-full px-4 py-3 bg-gray-600 text-white rounded-lg border border-cyan-500/30 focus:border-cyan-500 focus:outline-none"
+                  >
+                    <option value="neon">Neon</option>
+                    <option value="sunset">Sunset</option>
+                    <option value="ocean">Ocean</option>
+                    <option value="matrix">Matrix</option>
+                  </select>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="showTrails"
+                    checked={config.showTrails}
+                    onChange={(e) => handleConfigChange('showTrails', e.target.checked)}
+                    className="w-5 h-5 accent-cyan-500"
+                  />
+                  <label htmlFor="showTrails" className="text-gray-300 font-semibold cursor-pointer">
+                    Show Drone Trails
+                  </label>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="showGrid"
+                    checked={config.showGrid}
+                    checked={config.showGrid}
+                    onChange={(e) => handleConfigChange('showGrid', e.target.checked)}
+                    className="w-5 h-5 accent-cyan-500"
+                  />
+                  <label htmlFor="showGrid" className="text-gray-300 font-semibold cursor-pointer">
+                    Show Grid Overlay
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+          
+          {/* Info Panel */}
+          <div className="mt-6 bg-gradient-to-br from-blue-900/30 to-gray-800 rounded-xl p-6 border border-blue-500/30">
+            <h3 className="text-white font-bold text-xl mb-3 flex items-center gap-2">
+              <Activity size={24} className="text-blue-400" />
+              About the Bentley-Ottmann Algorithm
+            </h3>
+            <div className="grid md:grid-cols-2 gap-4">
+              <div>
+                <h4 className="text-cyan-400 font-semibold mb-2">How It Works</h4>
+                <p className="text-gray-300 text-sm leading-relaxed">
+                  The <strong>Bentley-Ottmann sweep line algorithm</strong> efficiently detects intersections 
+                  between line segments. The vertical red sweep line moves from left to right, maintaining an 
+                  active set of segments it currently intersects. When the sweep line encounters an intersection, 
+                  it's detected and highlighted with a collision marker.
+                </p>
+              </div>
+              <div>
+                <h4 className="text-cyan-400 font-semibold mb-2">Time Complexity</h4>
+                <p className="text-gray-300 text-sm leading-relaxed">
+                  <strong>O((n + k) log n)</strong> where <em>n</em> is the number of line segments and <em>k</em> is 
+                  the number of intersections. This is significantly more efficient than the naive O(n²) approach 
+                  for checking all pairs. The algorithm uses a balanced binary search tree to maintain the sweep 
+                  line status efficiently.
+                </p>
+              </div>
+              <div>
+                <h4 className="text-cyan-400 font-semibold mb-2">Real-World Applications</h4>
+                <p className="text-gray-300 text-sm leading-relaxed">
+                  • <strong>Air Traffic Control:</strong> Collision avoidance systems<br/>
+                  • <strong>Geographic Information Systems (GIS):</strong> Map overlay analysis<br/>
+                  • <strong>Computer Graphics:</strong> Hidden line removal<br/>
+                  • <strong>Robotics:</strong> Path planning and obstacle avoidance
+                </p>
+              </div>
+              <div>
+                <h4 className="text-cyan-400 font-semibold mb-2">Visual Features</h4>
+                <p className="text-gray-300 text-sm leading-relaxed">
+                  • <strong>Triangular Markers:</strong> Real-time drone position & heading<br/>
+                  • <strong>Collision Particles:</strong> Explosion effect at collision points<br/>
+                  • <strong>Animated Trails:</strong> Historical path visualization<br/>
+                  • <strong>Radar Display:</strong> Pulsing rings and grid overlay
+                </p>
+              </div>
+            </div>
+          </div>
+          
+          {/* Footer */}
+          <div className="mt-6 text-center text-gray-400 text-sm">
+            <p>Data Structures & Algorithms Project • Bentley-Ottmann Sweep Line Algorithm</p>
+            <p className="mt-1">Built with React & HTML5 Canvas • Real-time Collision Detection System</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default DroneCollisionSystem;
